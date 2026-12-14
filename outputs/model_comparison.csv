@@ -1,0 +1,5 @@
+Model,Accuracy,Precision (Weighted),Recall (Weighted),F1-Score (Weighted),F1-Score (Macro),Çıkarım Süresi (ms/pencere),Kapasite (pencere/sn),Eğitim Süresi (sn)
+1. Standalone 1D-CNN,0.6844,0.6517,0.6844,0.6634,0.3153,0.4422,2261.21,13.3
+2. Baseline LSTM,0.728,0.6966,0.728,0.7107,0.3609,0.4948,2020.82,15.8
+3. 1D-CNN + Bi-LSTM,0.7215,0.7108,0.7215,0.7128,0.3523,1.8018,554.99,43.7
+4. 1D-CNN + Bi-LSTM + Attention,0.7135,0.6948,0.7135,0.7035,0.3455,2.1407,467.13,52.0

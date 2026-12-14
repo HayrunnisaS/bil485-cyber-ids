@@ -1,0 +1,22 @@
+{
+  "1. Standalone 1D-CNN": {
+    "ms_per_window": 0.4422,
+    "windows_per_sec": 2261.21,
+    "device": "cpu"
+  },
+  "2. Baseline LSTM": {
+    "ms_per_window": 0.4948,
+    "windows_per_sec": 2020.82,
+    "device": "cpu"
+  },
+  "3. 1D-CNN + Bi-LSTM": {
+    "ms_per_window": 1.8018,
+    "windows_per_sec": 554.99,
+    "device": "cpu"
+  },
+  "4. 1D-CNN + Bi-LSTM + Attention": {
+    "ms_per_window": 2.1407,
+    "windows_per_sec": 467.13,
+    "device": "cpu"
+  }
+}
