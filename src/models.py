@@ -59,7 +59,7 @@ class BaselineLSTM(nn.Module):
 
 
 class CNN_BiLSTM(nn.Module):
-    """Ablasyon 3: 1D-CNN + Çift Yönlü LSTM (Attention olmadan)."""
+    """Ablasyon 3: 1D-CNN + Çift Yönlü LSTM (son zaman adımı çıkışı, Attention olmadan)."""
 
     def __init__(self, num_features, num_classes, hidden_dim=64):
         super().__init__()
@@ -83,7 +83,7 @@ class CNN_BiLSTM(nn.Module):
 
 
 class CNN_BiLSTM_Attention(nn.Module):
-    """Önerilen Ana Model: 1D-CNN + Bi-LSTM + Additive Attention."""
+    """Önerilen Ana Model: 1D-CNN + Bi-LSTM + Additive Attention (ağırlıklı bağlam vektörü)."""
 
     def __init__(self, num_features, num_classes, hidden_dim=64):
         super().__init__()

@@ -1,22 +1,27 @@
 {
   "1. Standalone 1D-CNN": {
-    "ms_per_window": 0.5293,
-    "windows_per_sec": 1889.31,
+    "ms_per_window": 1.213,
+    "windows_per_sec": 824.43,
     "device": "cpu"
   },
   "2. Baseline LSTM": {
-    "ms_per_window": 0.619,
-    "windows_per_sec": 1615.57,
+    "ms_per_window": 1.1342,
+    "windows_per_sec": 881.71,
     "device": "cpu"
   },
   "3. 1D-CNN + Bi-LSTM": {
-    "ms_per_window": 2.163,
-    "windows_per_sec": 462.32,
+    "ms_per_window": 3.247,
+    "windows_per_sec": 307.98,
     "device": "cpu"
   },
   "4. 1D-CNN + Bi-LSTM + Attention": {
-    "ms_per_window": 1.8262,
-    "windows_per_sec": 547.59,
+    "ms_per_window": 3.7597,
+    "windows_per_sec": 265.98,
+    "device": "cpu"
+  },
+  "0. Random Forest (baz çizgisi)": {
+    "ms_per_window": 27.215,
+    "windows_per_sec": 36.74,
     "device": "cpu"
   }
 }

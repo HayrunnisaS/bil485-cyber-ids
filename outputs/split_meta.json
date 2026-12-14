@@ -1,0 +1,10 @@
+{
+  "filenames_swapped": true,
+  "seq_len": 10,
+  "val_ratio": 0.15,
+  "num_features": 193,
+  "num_classes": 10,
+  "train_windows": 14903,
+  "val_windows": 2631,
+  "test_windows": 8233
+}

@@ -34,7 +34,14 @@ def measure_per_window_latency(model, X_test, device, batch_size=1, warmup_batch
     """Pencere başına ortalama çıkarım süresini (ms) ve throughput'u (pencere/sn) ölçer."""
     model.eval()
     n_samples = min(len(X_test), max_samples)
-    loader = DataLoader(TensorDataset(torch.tensor(X_test[:n_samples])), batch_size=batch_size, shuffle=False)
+    if n_samples == 0:
+        return 0.0, 0.0
+
+    loader = DataLoader(
+        TensorDataset(torch.tensor(X_test[:n_samples], dtype=torch.float32)),
+        batch_size=batch_size,
+        shuffle=False,
+    )
 
     with torch.no_grad():
         for i, (xb,) in enumerate(loader):
@@ -52,6 +59,26 @@ def measure_per_window_latency(model, X_test, device, batch_size=1, warmup_batch
         if device.type == "cuda":
             torch.cuda.synchronize()
         elapsed_sec = time.perf_counter() - start_t
+
+    ms_per_window = (elapsed_sec / n_samples) * 1000.0
+    windows_per_sec = n_samples / elapsed_sec if elapsed_sec > 0 else 0.0
+    return round(ms_per_window, 4), round(windows_per_sec, 2)
+
+
+def measure_sklearn_latency(model, X_test_flat, max_samples=500):
+    """Düzleştirilmiş pencereler için tek pencere çıkarım gecikmesini ölçer."""
+    n_samples = min(len(X_test_flat), max_samples)
+    if n_samples == 0:
+        return 0.0, 0.0
+
+    # Isınma
+    for i in range(min(5, n_samples)):
+        _ = model.predict(X_test_flat[i : i + 1])
+
+    start_t = time.perf_counter()
+    for i in range(n_samples):
+        _ = model.predict(X_test_flat[i : i + 1])
+    elapsed_sec = time.perf_counter() - start_t
 
     ms_per_window = (elapsed_sec / n_samples) * 1000.0
     windows_per_sec = n_samples / elapsed_sec if elapsed_sec > 0 else 0.0
@@ -79,7 +106,7 @@ def evaluate(model, loader, device, criterion):
         targets.extend(y_b.cpu().numpy())
         if attn is not None:
             attns.append(attn.cpu().numpy())
-    loss = total_loss / len(loader.dataset)
+    loss = total_loss / max(len(loader.dataset), 1)
     attns = np.concatenate(attns, axis=0) if attns else None
     return loss, np.array(preds), np.array(targets), attns
 
@@ -89,7 +116,13 @@ def train_one_model(model, train_loader, val_loader, device, class_weights, epoc
     criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": [], "val_macro_f1": []}
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "train_acc": [],
+        "val_acc": [],
+        "val_macro_f1": [],
+    }
     best_f1, best_state = -1.0, None
 
     for epoch in range(1, epochs + 1):
@@ -108,7 +141,7 @@ def train_one_model(model, train_loader, val_loader, device, class_weights, epoc
             correct += (logits.argmax(dim=1) == y_b).sum().item()
             total += len(y_b)
 
-        train_loss, train_acc = total_loss / total, correct / total
+        train_loss, train_acc = total_loss / max(total, 1), correct / max(total, 1)
         val_loss, v_preds, v_targets, _ = evaluate(model, val_loader, device, criterion)
         val_acc = accuracy_score(v_targets, v_preds)
         val_f1 = f1_score(v_targets, v_preds, average="macro", zero_division=0)
@@ -127,6 +160,9 @@ def train_one_model(model, train_loader, val_loader, device, class_weights, epoc
             f"Epoch [{epoch:02d}/{epochs}] | Train Loss: {train_loss:.4f} Acc: {train_acc:.4f} | "
             f"Val Loss: {val_loss:.4f} Acc: {val_acc:.4f} Macro-F1: {val_f1:.4f}"
         )
+
+    if best_state is None:
+        best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
     return history, best_state, best_f1
 
@@ -151,17 +187,26 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Kullanılan cihaz: {device}")
 
-    X_train, y_train, X_val, y_val, X_test, y_test, class_names = prepare_data(seq_len=10, output_dir=output_dir)
+    X_train, y_train, X_val, y_val, X_test, y_test, class_names = prepare_data(
+        seq_len=10, output_dir=output_dir
+    )
     num_features = X_train.shape[2]
     num_classes = len(class_names)
     labels_all = np.arange(num_classes)
 
     g = torch.Generator().manual_seed(SEED)
     train_loader = DataLoader(
-        TensorDataset(torch.tensor(X_train), torch.tensor(y_train)), batch_size=BATCH_SIZE, shuffle=True, generator=g
+        TensorDataset(torch.tensor(X_train), torch.tensor(y_train)),
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        generator=g,
     )
-    val_loader = DataLoader(TensorDataset(torch.tensor(X_val), torch.tensor(y_val)), batch_size=BATCH_SIZE)
-    test_loader = DataLoader(TensorDataset(torch.tensor(X_test), torch.tensor(y_test)), batch_size=BATCH_SIZE)
+    val_loader = DataLoader(
+        TensorDataset(torch.tensor(X_val), torch.tensor(y_val)), batch_size=BATCH_SIZE
+    )
+    test_loader = DataLoader(
+        TensorDataset(torch.tensor(X_test), torch.tensor(y_test)), batch_size=BATCH_SIZE
+    )
 
     class_weights = compute_class_weights(y_train, num_classes)
     print("Sınıf ağırlıkları:", dict(zip(class_names, class_weights.numpy().round(2))))
@@ -179,14 +224,15 @@ def main():
 
     for name, factory in model_factories.items():
         print(f"\n{'=' * 55}\nEğitiliyor: {name}\n{'=' * 55}")
-        set_seed(SEED)  # her model aynı başlangıç koşullarıyla (adil karşılaştırma)
+        set_seed(SEED)
         model = factory().to(device)
 
         start_t = time.perf_counter()
-        history, best_state, best_val_f1 = train_one_model(model, train_loader, val_loader, device, class_weights)
+        history, best_state, best_val_f1 = train_one_model(
+            model, train_loader, val_loader, device, class_weights
+        )
         train_elapsed = time.perf_counter() - start_t
 
-        # En iyi (validation'a göre seçilen) ağırlıklar yüklenir; TEST SETİ YALNIZCA BİR KEZ kullanılır
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
         _, preds, targets, attns = evaluate(model, test_loader, device, test_criterion)
         ms_per_win, win_per_sec = measure_per_window_latency(model, X_test, device, batch_size=1)
@@ -204,32 +250,56 @@ def main():
                 },
             )
         )
-        latency_summary[name] = {"ms_per_window": ms_per_win, "windows_per_sec": win_per_sec, "device": str(device)}
+        latency_summary[name] = {
+            "ms_per_window": ms_per_win,
+            "windows_per_sec": win_per_sec,
+            "device": str(device),
+        }
 
         if "Attention" in name:
             torch.save(best_state, os.path.join(output_dir, "best_model.pt"))
             main_history, main_preds, main_targets, main_attns = history, preds, targets, attns
 
             report_dict = classification_report(
-                targets, preds, labels=labels_all, target_names=class_names, output_dict=True, zero_division=0
+                targets,
+                preds,
+                labels=labels_all,
+                target_names=class_names,
+                output_dict=True,
+                zero_division=0,
             )
-            pd.DataFrame(report_dict).transpose().to_csv(os.path.join(output_dir, "per_class_report.csv"))
+            pd.DataFrame(report_dict).transpose().to_csv(
+                os.path.join(output_dir, "per_class_report.csv")
+            )
             print("\n--- ANA MODEL SINIF BAZLI RAPOR (TEST) ---")
             print(
                 classification_report(
-                    targets, preds, labels=labels_all, target_names=class_names, digits=4, zero_division=0
+                    targets,
+                    preds,
+                    labels=labels_all,
+                    target_names=class_names,
+                    digits=4,
+                    zero_division=0,
                 )
             )
 
     # Klasik baz çizgisi: Random Forest (düzleştirilmiş pencere)
     print(f"\n{'=' * 55}\nEğitiliyor: 0. Random Forest (klasik baz çizgisi)\n{'=' * 55}")
+    X_train_flat = X_train.reshape(len(X_train), -1)
+    X_test_flat = X_test.reshape(len(X_test), -1)
+
     start_t = time.perf_counter()
     rf = RandomForestClassifier(
-        n_estimators=200, n_jobs=-1, class_weight="balanced_subsample", random_state=SEED
+        n_estimators=150,
+        n_jobs=-1,
+        class_weight="balanced_subsample",
+        random_state=SEED,
     )
-    rf.fit(X_train.reshape(len(X_train), -1), y_train)
+    rf.fit(X_train_flat, y_train)
     rf_train_elapsed = time.perf_counter() - start_t
-    rf_preds = rf.predict(X_test.reshape(len(X_test), -1))
+    rf_preds = rf.predict(X_test_flat)
+    rf_ms, rf_wps = measure_sklearn_latency(rf, X_test_flat)
+
     results.insert(
         0,
         summarize(
@@ -238,12 +308,17 @@ def main():
             rf_preds,
             {
                 "Val Macro-F1 (model seçimi)": "-",
-                "Çıkarım Süresi (ms/pencere)": "-",
-                "Kapasite (pencere/sn)": "-",
+                "Çıkarım Süresi (ms/pencere)": rf_ms,
+                "Kapasite (pencere/sn)": rf_wps,
                 "Eğitim Süresi (sn)": round(rf_train_elapsed, 1),
             },
         ),
     )
+    latency_summary["0. Random Forest (baz çizgisi)"] = {
+        "ms_per_window": rf_ms,
+        "windows_per_sec": rf_wps,
+        "device": "cpu",
+    }
 
     df_res = pd.DataFrame(results)
     df_res.to_csv(os.path.join(output_dir, "model_comparison.csv"), index=False)
@@ -277,38 +352,55 @@ def main():
     # Confusion matrix (test)
     cm = confusion_matrix(main_targets, main_preds, labels=labels_all)
     plt.figure(figsize=(10, 8))
-    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=class_names, yticklabels=class_names)
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=class_names,
+        yticklabels=class_names,
+    )
     plt.title("Confusion Matrix - Test (1D-CNN + Bi-LSTM + Attention)")
     plt.xlabel("Tahmin Edilen Sınıf")
     plt.ylabel("Gerçek Sınıf")
-    plt.xticks(rotation=35)
+    plt.xticks(rotation=35, ha="right")
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "confusion_matrix.png"), dpi=300)
     plt.close()
 
-    # Satır-normalize confusion matrix (sınıf bazlı recall; hata analizi için daha okunaklı)
+    # Satır-normalize confusion matrix
     cm_norm = cm / np.maximum(cm.sum(axis=1, keepdims=True), 1)
     plt.figure(figsize=(10, 8))
-    sns.heatmap(cm_norm, annot=True, fmt=".2f", cmap="Blues", xticklabels=class_names, yticklabels=class_names)
+    sns.heatmap(
+        cm_norm,
+        annot=True,
+        fmt=".2f",
+        cmap="Blues",
+        xticklabels=class_names,
+        yticklabels=class_names,
+    )
     plt.title("Normalize Confusion Matrix (satır = gerçek sınıf)")
     plt.xlabel("Tahmin Edilen Sınıf")
     plt.ylabel("Gerçek Sınıf")
-    plt.xticks(rotation=35)
+    plt.xticks(rotation=35, ha="right")
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "confusion_matrix_normalized.png"), dpi=300)
     plt.close()
 
-    # Attention ağırlıkları (karar nedeni değil, odak dağılımı)
-    if main_attns is not None:
+    # Attention ağırlıkları (odak dağılımı)
+    if main_attns is not None and len(main_attns) > 0:
         n_show = min(15, len(main_attns))
+        seq_len_actual = main_attns.shape[1]
         plt.figure(figsize=(10, 4))
         sns.heatmap(
             main_attns[:n_show],
             cmap="YlOrRd",
             annot=True,
             fmt=".2f",
-            xticklabels=[f"Akış t-{9 - i}" for i in range(10)],
-            yticklabels=[f"Örnek {i + 1} ({class_names[main_targets[i]]})" for i in range(n_show)],
+            xticklabels=[f"Akış t-{seq_len_actual - 1 - i}" for i in range(seq_len_actual)],
+            yticklabels=[
+                f"Örnek {i + 1} ({class_names[main_targets[i]]})" for i in range(n_show)
+            ],
         )
         plt.title("Zaman Adımları Üzerindeki Attention Ağırlıkları (Odak Dağılımı)")
         plt.xlabel("Ardışık Ağ Akışı Zaman Adımı")

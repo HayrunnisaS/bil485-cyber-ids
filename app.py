@@ -3,7 +3,12 @@ import random
 import sys
 import time
 
-sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.join(BASE_DIR, "src")
+OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
+
+if SRC_DIR not in sys.path:
+    sys.path.append(SRC_DIR)
 
 import gradio as gr
 import joblib
@@ -15,9 +20,21 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+
 from models import CNN_BiLSTM_Attention
 
-OUTPUT_DIR = "outputs"
+required_files = [
+    os.path.join(OUTPUT_DIR, "label_encoder.pkl"),
+    os.path.join(OUTPUT_DIR, "demo_X.npy"),
+    os.path.join(OUTPUT_DIR, "demo_y.npy"),
+    os.path.join(OUTPUT_DIR, "best_model.pt"),
+]
+missing_files = [p for p in required_files if not os.path.exists(p)]
+if missing_files:
+    raise FileNotFoundError(
+        f"Gerekli çıktı dosyaları bulunamadı: {missing_files}. Önce 'python src/train.py' çalıştırın."
+    )
+
 le = joblib.load(os.path.join(OUTPUT_DIR, "label_encoder.pkl"))
 demo_X = np.load(os.path.join(OUTPUT_DIR, "demo_X.npy"))
 demo_y = np.load(os.path.join(OUTPUT_DIR, "demo_y.npy"))
@@ -28,7 +45,9 @@ num_classes = len(le.classes_)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 model = CNN_BiLSTM_Attention(num_features=num_features, num_classes=num_classes).to(device)
-model.load_state_dict(torch.load(os.path.join(OUTPUT_DIR, "best_model.pt"), map_location=device))
+model.load_state_dict(
+    torch.load(os.path.join(OUTPUT_DIR, "best_model.pt"), map_location=device)
+)
 model.eval()
 
 # Isınma: ilk çağrının gecikmesi çıkarım süresine yansımasın
@@ -39,8 +58,12 @@ with torch.no_grad():
     if device.type == "cuda":
         torch.cuda.synchronize()
 
-attack_indices = [int(i) for i, y_val in enumerate(demo_y) if le.classes_[y_val] != "Normal"]
-normal_indices = [int(i) for i, y_val in enumerate(demo_y) if le.classes_[y_val] == "Normal"]
+attack_indices = [
+    int(i) for i, y_val in enumerate(demo_y) if le.classes_[y_val] != "Normal"
+]
+normal_indices = [
+    int(i) for i, y_val in enumerate(demo_y) if le.classes_[y_val] == "Normal"
+]
 
 ATTACK_DESCRIPTIONS = {
     "Normal": "Standart kullanıcı ve protokol davranışı. Veri setinde normal trafik olarak etiketlenmiş akış.",
@@ -71,7 +94,14 @@ def build_attention_plot(attn_weights, pred_label, is_attack):
         highlight_color = "#f59e0b" if is_attack else "#818cf8"
         colors = [highlight_color if i == max_idx else base_color for i in range(n)]
 
-        bars = ax.bar(steps, attn_weights, color=colors, edgecolor="#cbd5e1", linewidth=0.6, width=0.62)
+        bars = ax.bar(
+            steps,
+            attn_weights,
+            color=colors,
+            edgecolor="#cbd5e1",
+            linewidth=0.6,
+            width=0.62,
+        )
         for bar, val in zip(bars, attn_weights):
             ax.text(
                 bar.get_x() + bar.get_width() / 2,
@@ -104,19 +134,19 @@ def build_attention_plot(attn_weights, pred_label, is_attack):
 def analyze_flow(sample_idx):
     idx = int(np.clip(int(sample_idx), 0, len(demo_X) - 1))
     seq_data = demo_X[idx]
-    x_tensor = torch.tensor(seq_data[np.newaxis, :, :], dtype=torch.float32).to(device)
+    x_tensor = torch.tensor(seq_data[np.newaxis, :, :], dtype=torch.float32, device=device)
     true_label = le.classes_[demo_y[idx]]
 
     with torch.no_grad():
         if device.type == "cuda":
-            torch.cuda.synchronize()  # zamanlamadan ÖNCE
+            torch.cuda.synchronize()
         t0 = time.perf_counter()
         logits, attn_weights = model(x_tensor)
         if device.type == "cuda":
             torch.cuda.synchronize()
         infer_ms = (time.perf_counter() - t0) * 1000.0
         probs = F.softmax(logits, dim=1).cpu().numpy()[0]
-        attn = attn_weights.cpu().numpy()[0]
+        attn = attn_weights.cpu().numpy()[0] if attn_weights is not None else np.ones(SEQ_LEN) / SEQ_LEN
 
     pred_idx = int(np.argmax(probs))
     pred_label = le.classes_[pred_idx]
@@ -137,8 +167,14 @@ def analyze_flow(sample_idx):
         badge_title = "NORMAL TRAFİK TAHMİNİ: NORMAL"
         title_color = "#6ee7b7"
 
-    match_text = "Etiket Eşleşmesi: DOĞRU" if is_correct else "Etiket Eşleşmesi: YANLIŞ (hata analizi için not alın)"
-    desc = ATTACK_DESCRIPTIONS.get(pred_label, "Ağ akışı derin öğrenme modeli tarafından sınıflandırıldı.")
+    match_text = (
+        "Etiket Eşleşmesi: DOĞRU"
+        if is_correct
+        else "Etiket Eşleşmesi: YANLIŞ (hata analizi için not alın)"
+    )
+    desc = ATTACK_DESCRIPTIONS.get(
+        pred_label, "Ağ akışı derin öğrenme modeli tarafından sınıflandırıldı."
+    )
 
     status_html = f"""
     <div style="background:{badge_bg}; border:1.5px solid {badge_border}; border-radius:12px; padding:16px 20px; margin-bottom:8px;">
@@ -176,13 +212,19 @@ def analyze_flow(sample_idx):
     rows = []
     for i in range(SEQ_LEN):
         step_vec = seq_data[i]
-        rows.append({
-            "Zaman Adımı": f"Akış t-{SEQ_LEN - 1 - i}",
-            "Attention Ağırlığı (α)": round(float(attn[i]), 4),
-            "Odak Seviyesi": "En Yüksek Odak" if i == peak_step_idx else ("Yüksek" if attn[i] > 1.2 / SEQ_LEN else "Normal"),
-            "Özellik Normu (L2)": round(float(np.linalg.norm(step_vec)), 2),
-            "Maks. Sinyal Sapması (Z)": round(float(np.max(np.abs(step_vec))), 2),
-        })
+        rows.append(
+            {
+                "Zaman Adımı": f"Akış t-{SEQ_LEN - 1 - i}",
+                "Attention Ağırlığı (α)": round(float(attn[i]), 4),
+                "Odak Seviyesi": (
+                    "En Yüksek Odak"
+                    if i == peak_step_idx
+                    else ("Yüksek" if attn[i] > 1.2 / SEQ_LEN else "Normal")
+                ),
+                "Özellik Normu (L2)": round(float(np.linalg.norm(step_vec)), 2),
+                "Maks. Sinyal Sapması (Z)": round(float(np.max(np.abs(step_vec))), 2),
+            }
+        )
     return status_html, prob_dict, fig, pd.DataFrame(rows)
 
 
@@ -196,7 +238,6 @@ def pick_random_normal():
     return (idx, *analyze_flow(idx))
 
 
-# CSS, Gradio sürümünden bağımsız çalışsın diye HTML <style> olarak gömülür
 CUSTOM_CSS = """
 <style>
 .gradio-container { background-color: #0b1120 !important; color: #f8fafc !important; }
@@ -207,7 +248,9 @@ CUSTOM_CSS = """
 """
 
 with gr.Blocks(title="BIL485 | Cyber-IDS SOC Paneli") as demo:
-    gr.HTML(CUSTOM_CSS + f"""
+    gr.HTML(
+        CUSTOM_CSS
+        + f"""
     <div style="background: linear-gradient(90deg, #0f172a 0%, #1e1b4b 50%, #0f172a 100%); border: 1px solid #334155; border-radius: 14px; padding: 20px 24px; margin-bottom: 12px;">
         <span style="background:#1d4ed8; color:#dbeafe; font-size:0.75rem; font-weight:700; padding:3px 10px; border-radius:999px; letter-spacing:0.06em;">BIL485 DERİN ÖĞRENME PROJESİ</span>
         <h1 style="margin:8px 0 4px 0; font-size:1.6rem; color:#f8fafc;">AI-SOC: 1D-CNN + Bi-LSTM + Attention Ağ Akışı Analiz Konsolu</h1>
@@ -219,7 +262,8 @@ with gr.Blocks(title="BIL485 | Cyber-IDS SOC Paneli") as demo:
             <div class="kpi-card"><div class="kpi-val">{str(device).upper()}</div><div class="kpi-lbl">Çalışma Ortamı</div></div>
         </div>
     </div>
-    """)
+    """
+    )
 
     with gr.Row():
         slider = gr.Slider(
