@@ -1,12 +1,17 @@
 import json
 import os
 import time
+
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import torch
 import torch.nn as nn
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -18,7 +23,11 @@ from sklearn.metrics import (
 from torch.utils.data import DataLoader, TensorDataset
 
 from models import BaselineLSTM, CNN_BiLSTM, CNN_BiLSTM_Attention, StandaloneCNN
-from preprocess import prepare_data
+from preprocess import SEED, prepare_data, set_seed
+
+EPOCHS = 15
+LR = 1e-3
+BATCH_SIZE = 256
 
 
 def measure_per_window_latency(model, X_test, device, batch_size=1, warmup_batches=10, max_samples=500):
@@ -49,14 +58,39 @@ def measure_per_window_latency(model, X_test, device, batch_size=1, warmup_batch
     return round(ms_per_window, 4), round(windows_per_sec, 2)
 
 
-def train_one_model(model, train_loader, test_loader, device, epochs=15, lr=1e-3):
-    criterion = nn.CrossEntropyLoss()
+def compute_class_weights(y_train, num_classes):
+    """Karekök-dengeli sınıf ağırlıkları (aşırı ağırlıkları yumuşatır)."""
+    counts = np.bincount(y_train, minlength=num_classes).astype(np.float64)
+    counts[counts == 0] = 1.0
+    w = (counts.sum() / (num_classes * counts)) ** 0.5
+    w = w / w.mean()
+    return torch.tensor(w, dtype=torch.float32)
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, criterion):
+    model.eval()
+    total_loss, preds, targets, attns = 0.0, [], [], []
+    for X_b, y_b in loader:
+        X_b, y_b = X_b.to(device), y_b.to(device)
+        logits, attn = model(X_b)
+        total_loss += criterion(logits, y_b).item() * len(y_b)
+        preds.extend(logits.argmax(dim=1).cpu().numpy())
+        targets.extend(y_b.cpu().numpy())
+        if attn is not None:
+            attns.append(attn.cpu().numpy())
+    loss = total_loss / len(loader.dataset)
+    attns = np.concatenate(attns, axis=0) if attns else None
+    return loss, np.array(preds), np.array(targets), attns
+
+
+def train_one_model(model, train_loader, val_loader, device, class_weights, epochs=EPOCHS, lr=LR):
+    """Model seçimi VALIDATION macro-F1'e göre yapılır; test seti kullanılmaz."""
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
-    best_f1 = -1.0
-    best_state = None
-    best_preds, best_targets, best_attns = None, None, None
+    history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": [], "val_macro_f1": []}
+    best_f1, best_state = -1.0, None
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -74,133 +108,158 @@ def train_one_model(model, train_loader, test_loader, device, epochs=15, lr=1e-3
             correct += (logits.argmax(dim=1) == y_b).sum().item()
             total += len(y_b)
 
-        train_loss = total_loss / total
-        train_acc = correct / total
-
-        model.eval()
-        val_loss, all_preds, all_targets, all_attns = 0.0, [], [], []
-        with torch.no_grad():
-            for X_b, y_b in test_loader:
-                X_b, y_b = X_b.to(device), y_b.to(device)
-                logits, attn = model(X_b)
-                loss = criterion(logits, y_b)
-                val_loss += loss.item() * len(y_b)
-                all_preds.extend(logits.argmax(dim=1).cpu().numpy())
-                all_targets.extend(y_b.cpu().numpy())
-                if attn is not None:
-                    all_attns.append(attn.cpu().numpy())
-
-        val_loss /= len(test_loader.dataset)
-        val_acc = accuracy_score(all_targets, all_preds)
-        macro_f1 = f1_score(all_targets, all_preds, average="macro", zero_division=0)
+        train_loss, train_acc = total_loss / total, correct / total
+        val_loss, v_preds, v_targets, _ = evaluate(model, val_loader, device, criterion)
+        val_acc = accuracy_score(v_targets, v_preds)
+        val_f1 = f1_score(v_targets, v_preds, average="macro", zero_division=0)
 
         history["train_loss"].append(train_loss)
         history["val_loss"].append(val_loss)
         history["train_acc"].append(train_acc)
         history["val_acc"].append(val_acc)
+        history["val_macro_f1"].append(val_f1)
 
-        if macro_f1 >= best_f1:
-            best_f1 = macro_f1
+        if val_f1 > best_f1:
+            best_f1 = val_f1
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            best_preds = np.array(all_preds)
-            best_targets = np.array(all_targets)
-            best_attns = np.concatenate(all_attns, axis=0) if all_attns else None
 
         print(
             f"Epoch [{epoch:02d}/{epochs}] | Train Loss: {train_loss:.4f} Acc: {train_acc:.4f} | "
-            f"Val Loss: {val_loss:.4f} Acc: {val_acc:.4f} Macro-F1: {macro_f1:.4f}"
+            f"Val Loss: {val_loss:.4f} Acc: {val_acc:.4f} Macro-F1: {val_f1:.4f}"
         )
 
-    return history, best_state, best_preds, best_targets, best_attns
+    return history, best_state, best_f1
+
+
+def summarize(name, targets, preds, extra):
+    row = {
+        "Model": name,
+        "Accuracy": round(accuracy_score(targets, preds), 4),
+        "Precision (Weighted)": round(precision_score(targets, preds, average="weighted", zero_division=0), 4),
+        "Recall (Weighted)": round(recall_score(targets, preds, average="weighted", zero_division=0), 4),
+        "F1-Score (Weighted)": round(f1_score(targets, preds, average="weighted", zero_division=0), 4),
+        "F1-Score (Macro)": round(f1_score(targets, preds, average="macro", zero_division=0), 4),
+    }
+    row.update(extra)
+    return row
 
 
 def main():
     output_dir = "outputs"
     os.makedirs(output_dir, exist_ok=True)
+    set_seed(SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Kullanılan cihaz: {device}")
 
-    X_train, y_train, X_test, y_test, class_names = prepare_data(seq_len=10, output_dir=output_dir)
+    X_train, y_train, X_val, y_val, X_test, y_test, class_names = prepare_data(seq_len=10, output_dir=output_dir)
     num_features = X_train.shape[2]
     num_classes = len(class_names)
+    labels_all = np.arange(num_classes)
 
-    train_loader = DataLoader(TensorDataset(torch.tensor(X_train), torch.tensor(y_train)), batch_size=256, shuffle=True)
-    test_loader = DataLoader(TensorDataset(torch.tensor(X_test), torch.tensor(y_test)), batch_size=256, shuffle=False)
+    g = torch.Generator().manual_seed(SEED)
+    train_loader = DataLoader(
+        TensorDataset(torch.tensor(X_train), torch.tensor(y_train)), batch_size=BATCH_SIZE, shuffle=True, generator=g
+    )
+    val_loader = DataLoader(TensorDataset(torch.tensor(X_val), torch.tensor(y_val)), batch_size=BATCH_SIZE)
+    test_loader = DataLoader(TensorDataset(torch.tensor(X_test), torch.tensor(y_test)), batch_size=BATCH_SIZE)
 
-    models_dict = {
-        "1. Standalone 1D-CNN": StandaloneCNN(num_features, num_classes),
-        "2. Baseline LSTM": BaselineLSTM(num_features, num_classes),
-        "3. 1D-CNN + Bi-LSTM": CNN_BiLSTM(num_features, num_classes),
-        "4. 1D-CNN + Bi-LSTM + Attention": CNN_BiLSTM_Attention(num_features, num_classes),
+    class_weights = compute_class_weights(y_train, num_classes)
+    print("Sınıf ağırlıkları:", dict(zip(class_names, class_weights.numpy().round(2))))
+    test_criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+
+    model_factories = {
+        "1. Standalone 1D-CNN": lambda: StandaloneCNN(num_features, num_classes),
+        "2. Baseline LSTM": lambda: BaselineLSTM(num_features, num_classes),
+        "3. 1D-CNN + Bi-LSTM": lambda: CNN_BiLSTM(num_features, num_classes),
+        "4. 1D-CNN + Bi-LSTM + Attention": lambda: CNN_BiLSTM_Attention(num_features, num_classes),
     }
 
-    results = []
-    latency_summary = {}
+    results, latency_summary = [], {}
     main_history, main_preds, main_targets, main_attns = None, None, None, None
 
-    for name, model in models_dict.items():
+    for name, factory in model_factories.items():
         print(f"\n{'=' * 55}\nEğitiliyor: {name}\n{'=' * 55}")
+        set_seed(SEED)  # her model aynı başlangıç koşullarıyla (adil karşılaştırma)
+        model = factory().to(device)
+
         start_t = time.perf_counter()
-        model = model.to(device)
-        history, best_state, preds, targets, attns = train_one_model(
-            model, train_loader, test_loader, device, epochs=15
-        )
+        history, best_state, best_val_f1 = train_one_model(model, train_loader, val_loader, device, class_weights)
         train_elapsed = time.perf_counter() - start_t
 
+        # En iyi (validation'a göre seçilen) ağırlıklar yüklenir; TEST SETİ YALNIZCA BİR KEZ kullanılır
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+        _, preds, targets, attns = evaluate(model, test_loader, device, test_criterion)
         ms_per_win, win_per_sec = measure_per_window_latency(model, X_test, device, batch_size=1)
 
-        acc = accuracy_score(targets, preds)
-        prec = precision_score(targets, preds, average="weighted", zero_division=0)
-        rec = recall_score(targets, preds, average="weighted", zero_division=0)
-        w_f1 = f1_score(targets, preds, average="weighted", zero_division=0)
-        m_f1 = f1_score(targets, preds, average="macro", zero_division=0)
-
-        results.append({
-            "Model": name,
-            "Accuracy": round(acc, 4),
-            "Precision (Weighted)": round(prec, 4),
-            "Recall (Weighted)": round(rec, 4),
-            "F1-Score (Weighted)": round(w_f1, 4),
-            "F1-Score (Macro)": round(m_f1, 4),
-            "Çıkarım Süresi (ms/pencere)": ms_per_win,
-            "Kapasite (pencere/sn)": win_per_sec,
-            "Eğitim Süresi (sn)": round(train_elapsed, 1),
-        })
-        latency_summary[name] = {
-            "ms_per_window": ms_per_win,
-            "windows_per_sec": win_per_sec,
-            "device": str(device),
-        }
+        results.append(
+            summarize(
+                name,
+                targets,
+                preds,
+                {
+                    "Val Macro-F1 (model seçimi)": round(best_val_f1, 4),
+                    "Çıkarım Süresi (ms/pencere)": ms_per_win,
+                    "Kapasite (pencere/sn)": win_per_sec,
+                    "Eğitim Süresi (sn)": round(train_elapsed, 1),
+                },
+            )
+        )
+        latency_summary[name] = {"ms_per_window": ms_per_win, "windows_per_sec": win_per_sec, "device": str(device)}
 
         if "Attention" in name:
             torch.save(best_state, os.path.join(output_dir, "best_model.pt"))
             main_history, main_preds, main_targets, main_attns = history, preds, targets, attns
 
-            # Sınıf bazlı Precision / Recall / F1 raporu
             report_dict = classification_report(
-                targets, preds, target_names=class_names, output_dict=True, zero_division=0
+                targets, preds, labels=labels_all, target_names=class_names, output_dict=True, zero_division=0
             )
-            df_class = pd.DataFrame(report_dict).transpose()
-            df_class.to_csv(os.path.join(output_dir, "per_class_report.csv"))
-            print("\n--- ANA MODEL SINIF BAZLI RAPOR ---")
-            print(classification_report(targets, preds, target_names=class_names, digits=4, zero_division=0))
+            pd.DataFrame(report_dict).transpose().to_csv(os.path.join(output_dir, "per_class_report.csv"))
+            print("\n--- ANA MODEL SINIF BAZLI RAPOR (TEST) ---")
+            print(
+                classification_report(
+                    targets, preds, labels=labels_all, target_names=class_names, digits=4, zero_division=0
+                )
+            )
+
+    # Klasik baz çizgisi: Random Forest (düzleştirilmiş pencere)
+    print(f"\n{'=' * 55}\nEğitiliyor: 0. Random Forest (klasik baz çizgisi)\n{'=' * 55}")
+    start_t = time.perf_counter()
+    rf = RandomForestClassifier(
+        n_estimators=200, n_jobs=-1, class_weight="balanced_subsample", random_state=SEED
+    )
+    rf.fit(X_train.reshape(len(X_train), -1), y_train)
+    rf_train_elapsed = time.perf_counter() - start_t
+    rf_preds = rf.predict(X_test.reshape(len(X_test), -1))
+    results.insert(
+        0,
+        summarize(
+            "0. Random Forest (baz çizgisi)",
+            y_test,
+            rf_preds,
+            {
+                "Val Macro-F1 (model seçimi)": "-",
+                "Çıkarım Süresi (ms/pencere)": "-",
+                "Kapasite (pencere/sn)": "-",
+                "Eğitim Süresi (sn)": round(rf_train_elapsed, 1),
+            },
+        ),
+    )
 
     df_res = pd.DataFrame(results)
     df_res.to_csv(os.path.join(output_dir, "model_comparison.csv"), index=False)
     with open(os.path.join(output_dir, "inference_benchmark.json"), "w", encoding="utf-8") as f:
         json.dump(latency_summary, f, indent=2, ensure_ascii=False)
 
-    print("\n--- ABLASYON VE ÇIKARIM HIZI KARŞILAŞTIRMASI ---")
+    print("\n--- ABLASYON VE ÇIKARIM HIZI KARŞILAŞTIRMASI (TEST SETİ) ---")
     print(df_res.to_string(index=False))
 
-    # Loss & Accuracy Eğrileri
+    # Loss & Accuracy eğrileri (train vs validation)
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
     axes[0].plot(main_history["train_loss"], label="Train Loss", marker="o")
     axes[0].plot(main_history["val_loss"], label="Validation Loss", marker="s")
     axes[0].set_title("1D-CNN + Bi-LSTM + Attention Loss Eğrisi")
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Cross-Entropy Loss")
+    axes[0].set_ylabel("Ağırlıklı Cross-Entropy Loss")
     axes[0].legend()
     axes[0].grid(True, alpha=0.3)
 
@@ -215,11 +274,11 @@ def main():
     plt.savefig(os.path.join(output_dir, "training_curves.png"), dpi=300)
     plt.close()
 
-    # Confusion Matrix
-    cm = confusion_matrix(main_targets, main_preds)
+    # Confusion matrix (test)
+    cm = confusion_matrix(main_targets, main_preds, labels=labels_all)
     plt.figure(figsize=(10, 8))
     sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=class_names, yticklabels=class_names)
-    plt.title("Confusion Matrix (1D-CNN + Bi-LSTM + Attention)")
+    plt.title("Confusion Matrix - Test (1D-CNN + Bi-LSTM + Attention)")
     plt.xlabel("Tahmin Edilen Sınıf")
     plt.ylabel("Gerçek Sınıf")
     plt.xticks(rotation=35)
@@ -227,20 +286,33 @@ def main():
     plt.savefig(os.path.join(output_dir, "confusion_matrix.png"), dpi=300)
     plt.close()
 
-    # Attention Ağırlık Görseli (Karar nedeni değil, odak dağılımı)
+    # Satır-normalize confusion matrix (sınıf bazlı recall; hata analizi için daha okunaklı)
+    cm_norm = cm / np.maximum(cm.sum(axis=1, keepdims=True), 1)
+    plt.figure(figsize=(10, 8))
+    sns.heatmap(cm_norm, annot=True, fmt=".2f", cmap="Blues", xticklabels=class_names, yticklabels=class_names)
+    plt.title("Normalize Confusion Matrix (satır = gerçek sınıf)")
+    plt.xlabel("Tahmin Edilen Sınıf")
+    plt.ylabel("Gerçek Sınıf")
+    plt.xticks(rotation=35)
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, "confusion_matrix_normalized.png"), dpi=300)
+    plt.close()
+
+    # Attention ağırlıkları (karar nedeni değil, odak dağılımı)
     if main_attns is not None:
+        n_show = min(15, len(main_attns))
         plt.figure(figsize=(10, 4))
         sns.heatmap(
-            main_attns[:15],
+            main_attns[:n_show],
             cmap="YlOrRd",
             annot=True,
             fmt=".2f",
-            xticklabels=[f"Paket t-{9 - i}" for i in range(10)],
-            yticklabels=[f"Örnek {i + 1} ({class_names[main_targets[i]]})" for i in range(15)],
+            xticklabels=[f"Akış t-{9 - i}" for i in range(10)],
+            yticklabels=[f"Örnek {i + 1} ({class_names[main_targets[i]]})" for i in range(n_show)],
         )
         plt.title("Zaman Adımları Üzerindeki Attention Ağırlıkları (Odak Dağılımı)")
-        plt.xlabel("Ardışık Ağ Paketi Zaman Adımı")
-        plt.ylabel("Test Akış Örnekleri")
+        plt.xlabel("Ardışık Ağ Akışı Zaman Adımı")
+        plt.ylabel("Test Pencereleri")
         plt.tight_layout()
         plt.savefig(os.path.join(output_dir, "attention_heatmap.png"), dpi=300)
         plt.close()

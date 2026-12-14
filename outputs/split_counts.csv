@@ -1,0 +1,11 @@
+Sınıf,Train,Val,Test
+Analysis,56,10,192
+Backdoor,54,9,165
+DoS,367,65,1230
+Exploits,938,166,3365
+Fuzzers,527,93,1849
+Generic,1584,280,3928
+Normal,3144,555,5610
+Reconnaissance,287,50,1062
+Shellcode,36,6,117
+Worms,5,1,16

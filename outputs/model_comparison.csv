@@ -1,5 +1,6 @@
-Model,Accuracy,Precision (Weighted),Recall (Weighted),F1-Score (Weighted),F1-Score (Macro),Çıkarım Süresi (ms/pencere),Kapasite (pencere/sn),Eğitim Süresi (sn)
-1. Standalone 1D-CNN,0.6844,0.6517,0.6844,0.6634,0.3153,0.4422,2261.21,13.3
-2. Baseline LSTM,0.728,0.6966,0.728,0.7107,0.3609,0.4948,2020.82,15.8
-3. 1D-CNN + Bi-LSTM,0.7215,0.7108,0.7215,0.7128,0.3523,1.8018,554.99,43.7
-4. 1D-CNN + Bi-LSTM + Attention,0.7135,0.6948,0.7135,0.7035,0.3455,2.1407,467.13,52.0
+Model,Accuracy,Precision (Weighted),Recall (Weighted),F1-Score (Weighted),F1-Score (Macro),Val Macro-F1 (model seçimi),Çıkarım Süresi (ms/pencere),Kapasite (pencere/sn),Eğitim Süresi (sn)
+0. Random Forest (baz çizgisi),0.7179,0.6912,0.7179,0.6651,0.3347,-,-,-,2.3
+1. Standalone 1D-CNN,0.6608,0.6434,0.6608,0.6474,0.3125,0.3866,0.5293,1889.31,7.6
+2. Baseline LSTM,0.7111,0.7019,0.7111,0.7053,0.3706,0.4712,0.619,1615.57,10.8
+3. 1D-CNN + Bi-LSTM,0.6972,0.7025,0.6972,0.6989,0.3536,0.4254,2.163,462.32,35.9
+4. 1D-CNN + Bi-LSTM + Attention,0.6889,0.709,0.6889,0.6949,0.3506,0.424,1.8262,547.59,37.9
